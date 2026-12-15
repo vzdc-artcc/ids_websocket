@@ -23,9 +23,20 @@ const io = new Server(httpServer, {
     },
 });
 
+const VATSIM_DATA_URL = 'https://data.vatsim.net/v3/vatsim-data.json';
+const VATSIM_POLL_INTERVAL_MS = 15000;
+const VATSIM_REQUEST_TIMEOUT_MS = 10000;
+
+// The last VATSIM data that was sent to the clients, so that new clients do not have to wait for the next update
+let latestVatsimData = null;
+
 // Listen for client connections
 io.on('connection', (socket) => {
     console.log('A client connected:', socket.id);
+
+    if (latestVatsimData) {
+        socket.emit('vatsim-data', latestVatsimData);
+    }
 
     // Listen for any events and broadcast them
     socket.onAny((event, ...args) => {
@@ -66,15 +77,30 @@ app.post('/api/vatis/flow', async (req, res) => {
     }
 });
 
+// The full feed is close to 1 MB (mostly pilots), so only forward what the IDS uses.
+// Keep in sync with types/vatsim.ts in the IDS.
+const pickVatsimData = (data) => ({
+    general: {
+        update_timestamp: data.general.update_timestamp,
+    },
+    controllers: data.controllers.map(({ callsign, frequency, facility }) => ({ callsign, frequency, facility })),
+    atis: data.atis.map(({ callsign, atis_code, text_atis }) => ({ callsign, atis_code, text_atis })),
+});
+
 // Function to ping the VATSIM API
 const pingVatsimApi = async () => {
     try {
-        const response = await fetch('https://data.vatsim.net/v3/vatsim-data.json');
+        const response = await fetch(VATSIM_DATA_URL, {
+            signal: AbortSignal.timeout(VATSIM_REQUEST_TIMEOUT_MS),
+        });
         if (response.ok) {
-            const data = await response.json();
+            const data = pickVatsimData(await response.json());
 
-            // Emit the data to all connected clients if needed
-            io.emit('vatsim-data', data);
+            // VATSIM does not publish on our schedule, so do not send the same data twice
+            if (data.general.update_timestamp !== latestVatsimData?.general.update_timestamp) {
+                latestVatsimData = data;
+                io.emit('vatsim-data', data);
+            }
         } else {
             console.error('Error fetching VATSIM API data:', response.statusText);
         }
@@ -83,8 +109,9 @@ const pingVatsimApi = async () => {
     }
 };
 
-// Ping the VATSIM API every 15 seconds
-setInterval(pingVatsimApi, 15000);
+// Ping the VATSIM API now and then every 15 seconds. The timeout is shorter than the interval, so pings never overlap
+pingVatsimApi();
+setInterval(pingVatsimApi, VATSIM_POLL_INTERVAL_MS);
 
 // Start the server on port 3000 (or any port you prefer)
 const PORT = process.env.PORT || 3002;
