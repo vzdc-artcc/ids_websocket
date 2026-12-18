@@ -46,6 +46,20 @@ let vnasEtag = null;
 // When vNAS last answered. Its data has a timestamp too, but that one only moves when a controller changes something
 let vnasCheckedAt = null;
 
+// OIS gives the release times of the IDS. Its change notifications only say what changed, so the IDS fetches the releases
+// itself (/api/ois/sync), and the clients refresh when a time changed
+const OIS_API_URL = process.env.OIS_API_URL;
+const OIS_API_TOKEN = process.env.OIS_API_TOKEN;
+const OIS_TOPICS = ['flow.release', 'flow.cfr', 'tmu.gdp'];
+// Notifications usually come in bursts, e.g. when a TMU moves several releases
+const OIS_SYNC_DELAY_MS = 2000;
+// In case a notification is lost, e.g. while reconnecting
+const OIS_FALLBACK_SYNC_MS = 60 * 1000;
+const OIS_MAX_RETRY_MS = 60 * 1000;
+
+// For the status line: whether notifications arrive, and what the IDS last found wrong with OIS
+let oisStatus = null;
+
 // Listen for client connections
 io.on('connection', (socket) => {
     console.log('A client connected:', socket.id);
@@ -56,6 +70,9 @@ io.on('connection', (socket) => {
     if (latestVnasData) {
         socket.emit('vnas-data', latestVnasData);
         socket.emit('vnas-checked', vnasCheckedAt);
+    }
+    if (oisStatus) {
+        socket.emit('ois-status', oisStatus);
     }
 
     // Listen for any events and broadcast them
@@ -224,6 +241,83 @@ const pingVnasApi = async () => {
         console.error('Error pinging vNAS API:', error);
     }
 };
+
+const setOisStatus = (change) => {
+    const status = { connected: false, problem: null, ...oisStatus, ...change };
+    if (JSON.stringify(status) !== JSON.stringify(oisStatus)) {
+        oisStatus = status;
+        io.emit('ois-status', status);
+    }
+};
+
+const syncOisReleases = async () => {
+    try {
+        const response = await fetch(`${IDS_URL}/api/ois/sync`, {
+            method: 'POST',
+            // The IDS waits a few seconds between syncs, and each one asks OIS once per airport
+            signal: AbortSignal.timeout(30 * 1000),
+        });
+        if (!response.ok) {
+            console.error('Error syncing OIS releases:', response.statusText);
+            return;
+        }
+        const { changed, problem } = await response.json();
+        setOisStatus({ problem: problem ?? null });
+        if (changed) {
+            io.emit('refresh-release');
+        }
+    } catch (error) {
+        console.error('Error syncing OIS releases:', error.message);
+    }
+};
+
+let oisSyncTimeout = null;
+const scheduleOisSync = () => {
+    clearTimeout(oisSyncTimeout);
+    oisSyncTimeout = setTimeout(syncOisReleases, OIS_SYNC_DELAY_MS);
+};
+
+let oisRetryMs = 1000;
+const connectToOis = () => {
+    // OIS takes the token as a subprotocol, which Node's built-in WebSocket can send
+    const oisSocket = new WebSocket(`${OIS_API_URL.replace(/^http/, 'ws').replace(/\/+$/, '')}/api/v1/ws`,
+        ['ois.v1', `ois.bearer.${OIS_API_TOKEN}`]);
+
+    oisSocket.addEventListener('open', () => {
+        oisRetryMs = 1000;
+        oisSocket.send(JSON.stringify({ subscribe: OIS_TOPICS }));
+        setOisStatus({ connected: true });
+        // Notifications sent while disconnected are lost
+        scheduleOisSync();
+    });
+    oisSocket.addEventListener('message', (event) => {
+        try {
+            const { topic } = JSON.parse(event.data);
+            if (OIS_TOPICS.includes(topic)) {
+                scheduleOisSync();
+            }
+        } catch {
+            // Not a notification
+        }
+    });
+    oisSocket.addEventListener('close', () => {
+        setOisStatus({ connected: false });
+        // Up to a minute apart, with jitter, so that a restart of OIS is not hit by every client at once
+        const delay = oisRetryMs * (0.5 + Math.random());
+        oisRetryMs = Math.min(oisRetryMs * 2, OIS_MAX_RETRY_MS);
+        setTimeout(connectToOis, delay);
+    });
+    // A close event follows every error
+    oisSocket.addEventListener('error', (event) => {
+        console.error('OIS websocket error:', event.message || event.type);
+    });
+};
+
+if (OIS_API_URL && OIS_API_TOKEN) {
+    connectToOis();
+    syncOisReleases();
+    setInterval(syncOisReleases, OIS_FALLBACK_SYNC_MS);
+}
 
 // Ping both APIs now and then every 15 seconds. The timeout is shorter than the interval, so pings never overlap
 pingVatsimApi();
