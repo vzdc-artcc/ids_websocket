@@ -3,6 +3,7 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import fetch from 'node-fetch';
 import dotenv from 'dotenv';
+import { createHmac } from 'crypto';
 
 dotenv.config();
 
@@ -51,6 +52,8 @@ let vnasCheckedAt = null;
 const OIS_API_URL = process.env.OIS_API_URL;
 const OIS_API_TOKEN = process.env.OIS_API_TOKEN;
 const OIS_TOPICS = ['flow.release', 'flow.cfr', 'tmu.gdp'];
+// Proves to the IDS that this server knows the OIS token, without sending it
+const OIS_SYNC_KEY = OIS_API_TOKEN ? createHmac('sha256', OIS_API_TOKEN).update('ids-ois-sync').digest('hex') : null;
 // Notifications usually come in bursts, e.g. when a TMU moves several releases
 const OIS_SYNC_DELAY_MS = 2000;
 // In case a notification is lost, e.g. while reconnecting
@@ -59,6 +62,9 @@ const OIS_MAX_RETRY_MS = 60 * 1000;
 
 // For the status line: whether notifications arrive, and what the IDS last found wrong with OIS
 let oisStatus = null;
+
+// The data that this server gets from VATSIM, vNAS and OIS. The IDS pages still send refresh-release themselves
+const SERVER_EVENTS = new Set(['vatsim-data', 'vnas-data', 'vnas-checked', 'ois-status']);
 
 // Listen for client connections
 io.on('connection', (socket) => {
@@ -75,8 +81,12 @@ io.on('connection', (socket) => {
         socket.emit('ois-status', oisStatus);
     }
 
-    // Listen for any events and broadcast them
+    // Listen for any events and broadcast them, except the ones only this server sends, so a client cannot fake them
     socket.onAny((event, ...args) => {
+        if (SERVER_EVENTS.has(event)) {
+            console.warn(`Ignored event ${event} from client ${socket.id}`);
+            return;
+        }
         console.log(`Received event: ${event} with args:`, args);
         io.emit(event, ...args); // Broadcast the event to all connected clients
     });
@@ -254,11 +264,15 @@ const syncOisReleases = async () => {
     try {
         const response = await fetch(`${IDS_URL}/api/ois/sync`, {
             method: 'POST',
+            headers: { 'x-ois-sync-key': OIS_SYNC_KEY },
             // The IDS waits a few seconds between syncs, and each one asks OIS once per airport
             signal: AbortSignal.timeout(30 * 1000),
         });
         if (!response.ok) {
-            console.error('Error syncing OIS releases:', response.statusText);
+            console.error('Error syncing OIS releases:', response.status, response.statusText);
+            // e.g. 401 when the IDS has another OIS token: changes made in OIS no longer reach the IDS. SYNC is one of the
+            // IDS's problem codes (OisProblem in types/release.ts)
+            setOisStatus({ problem: 'SYNC' });
             return;
         }
         const { changed, problem } = await response.json();
