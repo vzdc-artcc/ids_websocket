@@ -132,6 +132,8 @@ app.post('/api/vatis/flow', async (req, res) => {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
+                // vATIS signs its updates, and the IDS checks that
+                ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}),
             },
             body: JSON.stringify(req.body),
         });
@@ -149,7 +151,8 @@ app.post('/api/vatis/flow', async (req, res) => {
             }
         }
 
-        res.status(200).send();
+        // The IDS refuses updates that vATIS did not sign, so nothing went out to the clients
+        res.status(response.status === 401 ? 401 : 200).send();
     } catch (error) {
         console.error('Error forwarding data:', error);
         res.status(500).json({ message: 'Error forwarding data', error });
