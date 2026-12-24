@@ -31,6 +31,28 @@ const VATSIM_REQUEST_TIMEOUT_MS = 10000;
 // The last VATSIM data that was sent to the clients, so that new clients do not have to wait for the next update
 let latestVatsimData = null;
 
+// The last ATIS of each airport that vATIS sent, for clients that connect before the VATSIM data has it.
+// After ten minutes, the IDS uses the VATSIM data anyway
+const recentAtis = new Map();
+const RECENT_ATIS_MS = 10 * 60 * 1000;
+const MAX_RECENT_ATIS = 100;
+const ATIS_TYPES = ['combined', 'departure', 'arrival'];
+
+const isAtis = ({ facility, atisType } = {}) => /^[A-Z0-9]{4}$/.test(facility) && ATIS_TYPES.includes(atisType);
+
+const rememberAtis = (atis) => {
+    const key = `${atis.facility}-${atis.atisType}`;
+    recentAtis.delete(key); // Maps keep insertion order, so the first key is the oldest
+    recentAtis.set(key, { atis, receivedDuring: latestVatsimData?.general.update_timestamp, receivedAt: Date.now() });
+    if (recentAtis.size > MAX_RECENT_ATIS) {
+        recentAtis.delete(recentAtis.keys().next().value);
+    }
+};
+
+const getRecentAtis = () => [...recentAtis.values()]
+    .filter(({ receivedAt }) => Date.now() - receivedAt < RECENT_ATIS_MS)
+    .map(({ atis, receivedDuring }) => ({ atis, receivedDuring }));
+
 const VNAS_DATA_URL = 'https://live.env.vnas.vatsim.net/data-feed/controllers.json';
 // ZDC and the ARTCCs around it
 const VNAS_ARTCCS = ['ZDC', 'ZNY', 'ZOB', 'ZID', 'ZTL', 'ZJX', 'ZBW'];
@@ -64,12 +86,17 @@ const OIS_MAX_RETRY_MS = 60 * 1000;
 let oisStatus = null;
 
 // The data that this server gets from VATSIM, vNAS and OIS. The IDS pages still send refresh-release themselves
-const SERVER_EVENTS = new Set(['vatsim-data', 'vnas-data', 'vnas-checked', 'ois-status']);
+const SERVER_EVENTS = new Set(['recent-atis', 'vatsim-data', 'vnas-data', 'vnas-checked', 'ois-status']);
 
 // Listen for client connections
 io.on('connection', (socket) => {
     console.log('A client connected:', socket.id);
 
+    // Before the VATSIM data, so that the first thing a page shows is the current ATIS, and not a change to it
+    const recent = getRecentAtis();
+    if (recent.length > 0) {
+        socket.emit('recent-atis', recent);
+    }
     if (latestVatsimData) {
         socket.emit('vatsim-data', latestVatsimData);
     }
@@ -83,7 +110,7 @@ io.on('connection', (socket) => {
 
     // Listen for any events and broadcast them, except the ones only this server sends, so a client cannot fake them
     socket.onAny((event, ...args) => {
-        if (SERVER_EVENTS.has(event)) {
+        if (SERVER_EVENTS.has(event) || event.endsWith('-atis')) {
             console.warn(`Ignored event ${event} from client ${socket.id}`);
             return;
         }
@@ -113,7 +140,12 @@ app.post('/api/vatis/flow', async (req, res) => {
             const data = await response.json();
             if (data !== false) {
                 io.emit(`${data.facilityId}-flow`, data.runways); // Emit an event to all connected clients
-                io.emit(`${data.facilityId}-atis`, req.body);
+            }
+            // The IDS answers false when it does not change the flow (no such preset, or auto flow is off). The ATIS is
+            // still the current one
+            if (isAtis(req.body)) {
+                rememberAtis(req.body);
+                io.emit(`${req.body.facility}-atis`, req.body);
             }
         }
 
